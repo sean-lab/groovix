@@ -444,6 +444,7 @@ html{scroll-padding-bottom:150px}
     <section class="module" style="--mc:var(--c1)" aria-labelledby="m-vco">
       <h2 class="mhead" id="m-vco"><span class="jewel" aria-hidden="true"></span><span class="en">VCO</span><span class="ko">오실레이터</span></h2>
       <p class="idlenote" id="vcoIdle" hidden>지금은 녹음된 악기 소리를 쓰고 있어서 이 부분은 쉬고 있어요. RANGE로 옥타브만 바꿀 수 있어요.</p>
+      <p class="idlenote" id="vcoVox" hidden>합창 음색에서는 OSC 1 WAVE가 목소리의 결을, DETUNE이 목소리들이 퍼진 정도를, NOISE가 숨소리를, RANGE가 옥타브를 정해요.</p>
       <div class="mbody">
         <div class="grp"><div class="glab">Osc 1</div><div class="ctls"><div data-s="w1"></div><div data-k="l1"></div></div></div>
         <div class="grp"><div class="glab">Osc 2</div><div class="ctls"><div data-s="w2"></div><div data-k="s2"></div><div data-k="d2"></div><div data-k="l2"></div></div></div>
@@ -612,6 +613,8 @@ const INSTS = [
   ['flute', '플루트'], ['sax', '색소폰'], ['trumpet', '트럼펫'], ['harp', '하프'], ['xylo', '실로폰'],
 ];
 PARAMS.inst = { sel: [o('', '-', '신스')].concat(INSTS.map(([k, ko]) => o(k, k, ko))), label: 'Inst', ko: '녹음된 악기', def: '' };
+// 'choir': the oscillators feed a small choir that sings syllables through formant filters (see Engine.choirVoice).
+PARAMS.vox = { sel: [o('', '-', '신스'), o('choir', 'CHOIR', '합창')], label: 'Voice', ko: '목소리 합창', def: '' };
 const TRACKS = [
   { en: 'BASS', ko: '베이스', col: '--c1', pi: 4 },
   { en: 'CHORDS', ko: '화음', col: '--c4', pi: 0 },
@@ -655,6 +658,10 @@ PRESETS.push(
   REC('harp', 'HARP', '하프', { ar: 1.2, rmix: 0.3 }),
   REC('xylo', 'XYLOPHONE', '실로폰', { ar: 0.5, rmix: 0.15 }),
 );
+// Voices: a tiny high choir. RANGE sets the octave, OSC 1 WAVE the grain of the voices, DETUNE how far apart the singers
+// are, NOISE the breath; the filter, envelopes, LFO and effects work as for any synth sound.
+PRESETS.push({ n: 'TINY CHOIR', ko: '꼬마 합창단 · 작고 높은 목소리들이 라랄라 노래해요', vox: true,
+  p: { vox: 'choir', w1: 'sawtooth', r1: 1, d2: 16, l1: 1, l2: 0, noise: 0.08, cut: 7000, res: 0, fenv: 0, key: 0, aa: 0.015, ad: 0.6, as: 0.9, ar: 0.16, lr: 5.5, lp: 0, chorus: 1, dt: 0.5, dfb: 0.2, dmix: 0.08, rsize: 2.4, rmix: 0.24 } });
 const PI = n => PRESETS.findIndex(p => p.n === n);
 
 /* ===================== beats ===================== */
@@ -1015,6 +1022,10 @@ const TX = {
   '수정됨': ['edited', '編集済み'],
   '실제 악기 녹음': ['Recorded instruments', '実際の楽器の録音'],
   '신스 음색': ['Synth sounds', 'シンセ音色'],
+  '목소리 합창': ['Voices', '声の合唱'],
+  '꼬마 합창단 · 작고 높은 목소리들이 라랄라 노래해요': ['Tiny choir · small, high voices singing la-la-la', 'ちびっこ合唱団 · 小さく高い声たちがラララと歌う'],
+  '합창 음색에서는 OSC 1 WAVE가 목소리의 결을, DETUNE이 목소리들이 퍼진 정도를, NOISE가 숨소리를, RANGE가 옥타브를 정해요.': ['With the choir sound, OSC 1 WAVE sets the grain of the voices, DETUNE how far apart the singers are, NOISE the breath and RANGE the octave.', '合唱の音色では、OSC 1 WAVEが声の質感を、DETUNEが声どうしの広がりを、NOISEが息の音を、RANGEがオクターブを決めます。'],
+  '합창': ['Choir', '合唱'],
   '실제 녹음': ['real recording', '実際の録音'],
   '오실레이터': ['Oscillators', 'オシレーター'],
   '필터': ['Filter', 'フィルター'],
@@ -1295,6 +1306,26 @@ function loadInst(key) {
 }
 function loadUsedInsts() { for (const tr of tracks) if (tr.patch.inst) loadInst(tr.patch.inst); }
 
+/* ===================== choir ===================== */
+// Formants (Hz) of sung vowels for a high voice, and their bandwidths. A tiny voice has a short vocal tract, so every
+// formant is raised by VOX_K; the pitch itself comes from RANGE.
+const VOWELS = { a: [800, 1150, 2900], e: [400, 2000, 2800], i: [270, 2140, 2950], o: [450, 800, 2830], u: [325, 700, 2700] };
+// How loud each formant is; the front vowels (e, i) are heard by their high second formant, so it is kept strong.
+const VOX_GAIN = { a: [1, 0.6, 0.3], e: [1, 0.9, 0.4], i: [0.8, 1.1, 0.5], o: [1, 0.5, 0.2], u: [1, 0.4, 0.15] };
+const VOX_BW = [80, 90, 120], VOX_K = 1.22;
+// Consonants: where the formants start, how long they stay there, how fast they move to the vowel, how loud the start is,
+// and for p a puff of breath.
+const CONS = {
+  b: { f: [250, 800, 2200], hold: 0.012, tc: 0.018, a0: 0.04 },
+  p: { f: [250, 800, 2200], hold: 0.016, tc: 0.018, a0: 0.02, puff: 0.5 },
+  d: { f: [300, 1700, 2600], hold: 0.01, tc: 0.02, a0: 0.05 },
+  l: { f: [380, 1100, 2700], hold: 0.04, tc: 0.03, a0: 0.45 },
+  n: { f: [280, 1600, 2600], hold: 0.05, tc: 0.025, a0: 0.3 },
+  m: { f: [280, 900, 2300], hold: 0.055, tc: 0.025, a0: 0.3 },
+};
+// Each new note sings the next syllable, so a melody comes out as cheerful nonsense; notes struck together share one.
+const SYLLABLES = ['la', 'ba', 'di', 'do', 'la', 'pa', 'lu', 'ba', 'mi', 'la', 'bo', 'de'].map(x => ({ c: x[0], v: x[1] }));
+
 class Engine {
   constructor(ctx, patch, song, opts = {}) {
     this.level = opts.level || (() => volGain(song.vol));
@@ -1412,6 +1443,13 @@ class Engine {
     for (const v of this.voices) {
       if (v.dead) continue;
       if (v.smp && !['cut', 'key', 'ft', 'res'].includes(id)) continue;
+      if (v.choir) {
+        if (id === 'w1') v.singers.forEach(s => { s.o.type = p.w1; });
+        else if (id === 'r1') v.singers.forEach(s => s.o.frequency.setTargetAtTime(mtof(v.midi) * Math.pow(2, p.r1), t, 0.006));
+        else if (id === 'd2') v.singers.forEach(s => s.o.detune.setTargetAtTime(s.k * Math.abs(p.d2), t, 0.01));
+        else if (id === 'noise') v.gn.gain.setTargetAtTime(p.noise * 0.6, t, 0.01);
+        if (!['cut', 'key', 'ft', 'res'].includes(id)) continue;
+      }
       switch (id) {
         case 'w1': v.o1.type = p.w1; break;
         case 'w2': v.o2.type = p.w2; break;
@@ -1438,6 +1476,7 @@ class Engine {
     const c = this.ctx, p = this.patch;
     t = Math.max(t, c.currentTime);
     if (p.inst) return this.sampleVoice(midi, vel, t);
+    if (p.vox === 'choir') return this.choirVoice(midi, vel, t);
     this.steal(t);
     const f = mtof(midi) * Math.pow(2, p.r1), r2 = Math.pow(2, p.s2 / 12);
     const o1 = c.createOscillator(), o2 = c.createOscillator(), os = c.createOscillator(), nz = c.createBufferSource();
@@ -1509,6 +1548,66 @@ class Engine {
     return v;
   }
 
+  // Tiny choir: four singers a few cents apart, each with its own vibrato, scoop up into the note together and sing one
+  // syllable: three band-pass filters at the vowel's formants, moved from the consonant's shape to the vowel's.
+  // Then the same filter and VCA as a synth voice.
+  choirVoice(midi, vel, t) {
+    const c = this.ctx, p = this.patch;
+    this.steal(t);
+    if (this.sylT == null || Math.abs(t - this.sylT) > 0.03) { this.sylN = (this.sylN || 0) + 1; this.sylT = t; }
+    const syl = SYLLABLES[this.sylN % SYLLABLES.length], V = VOWELS[syl.v], C = CONS[syl.c];
+    const f = mtof(midi) * Math.pow(2, p.r1), from = this.lastMidi, gl = p.glide;
+    const start = gl > 0.002 && from != null && from !== midi ? mtof(from) * Math.pow(2, p.r1) : f * Math.pow(2, -50 / 1200);
+    const src = c.createGain(); src.gain.value = 0.25;
+    const pitchIn = c.createGain(), filtIn = c.createGain(), extra = [], singers = [];
+    for (const k of [-1, -0.35, 0.3, 1]) {
+      const o = c.createOscillator(), vib = c.createOscillator(), vg = c.createGain();
+      o.type = p.w1;
+      o.detune.value = k * Math.abs(p.d2) + (Math.random() - 0.5) * 6;
+      o.frequency.setValueAtTime(start, t);
+      o.frequency.exponentialRampToValueAtTime(f, t + Math.max(gl, 0.06));
+      vib.frequency.value = 5 + Math.random() * 1.5;
+      vg.gain.setValueAtTime(0, t); vg.gain.linearRampToValueAtTime(12 + Math.random() * 10, t + 0.4);
+      vib.connect(vg); vg.connect(o.detune); pitchIn.connect(o.detune); o.connect(src);
+      o.start(t); vib.start(t);
+      singers.push({ o, k }); extra.push(o, vib);
+    }
+    this.lastMidi = midi;
+    // breath: steady at the NOISE level, with a puff at the start of p
+    const nz = c.createBufferSource(), gn = c.createGain();
+    nz.buffer = this.noiseBuf; nz.loop = true;
+    gn.gain.setValueAtTime(p.noise * 0.6 + (C.puff || 0), t);
+    gn.gain.setTargetAtTime(p.noise * 0.6, t + 0.02, 0.012);
+    nz.connect(gn); gn.connect(src); nz.start(t, Math.random() * 1.5);
+    // vowel: three formant filters, moving from the consonant to the vowel
+    const art = c.createGain(), fm = [];
+    art.gain.setValueAtTime(C.a0 * 3.2, t);
+    art.gain.linearRampToValueAtTime(3.2, t + C.hold + C.tc * 2);
+    for (let i = 0; i < 3; i++) {
+      const b = c.createBiquadFilter(), g = c.createGain();
+      b.type = 'bandpass'; b.Q.value = V[i] / VOX_BW[i];
+      b.frequency.setValueAtTime(C.f[i] * VOX_K, t);
+      b.frequency.setTargetAtTime(V[i] * VOX_K, t + C.hold, C.tc);
+      g.gain.value = VOX_GAIN[syl.v][i];
+      src.connect(b); b.connect(g); g.connect(art);
+      fm.push(b);
+    }
+    const fA = c.createBiquadFilter(), fB = c.createBiquadFilter(), q = qFor(p.ft, p.res), fc = this.cutFor(midi);
+    fA.type = p.ft; fB.type = p.ft; fA.Q.value = q[0]; fB.Q.value = q[1]; fA.frequency.value = fc; fB.frequency.value = fc;
+    const vca = c.createGain(); vca.gain.value = 0;
+    art.connect(fA); fA.connect(fB); fB.connect(vca); vca.connect(this.voiceBus);
+    filtIn.connect(fA.detune); filtIn.connect(fB.detune);
+    this.lfoPitch.connect(pitchIn); this.lfoFilt.connect(filtIn);
+    const amp = { t, A: Math.max(0.002, p.aa), dtc: Math.max(0.003, p.ad / 4), S: p.as, peak: 0.3 * (0.35 + 0.65 * vel), base: 0 };
+    const fe = { t, A: Math.max(0.001, p.fa), dtc: Math.max(0.003, p.fd / 4), S: p.fs, peak: p.fenv * 4800 * (0.6 + 0.4 * vel), base: 0 };
+    envAttack(vca.gain, amp); envAttack(fA.detune, fe); envAttack(fB.detune, fe);
+    const v = { eng: this, choir: true, midi, vel, t0: t, rel: null, rtc: 0.01, killed: false, dead: false, stopT: null,
+      o1: singers[0].o, o2: null, os: null, nz, extra, singers, gn, fm, fA, fB, vca, pitchIn, filtIn, amp, fe };
+    singers[0].o.onended = () => this.cleanup(v);
+    this.voices.push(v);
+    return v;
+  }
+
   // Scheduled note with a known length (arpeggiator, loop playback).
   note(midi, vel, t, dur) { const v = this.voice(midi, vel, t); if (v) this.release(v, v.t0 + Math.max(0.02, dur)); return v; }
 
@@ -1520,6 +1619,7 @@ class Engine {
     v.rtc = Math.max(0.002, p.ar / 4);
     envReleaseAt(v.vca.gain, v.amp, t, v.rtc);
     envReleaseAt(v.fA.detune, v.fe, t, ftc); envReleaseAt(v.fB.detune, v.fe, t, ftc);
+    if (v.fm) v.fm.forEach((b, i) => b.frequency.setTargetAtTime(VOWELS.u[i] * VOX_K, t, 0.05));
     v.rel = t;
     this.stopAt(v, t + v.rtc * 9 + 0.03);
   }
@@ -1540,7 +1640,7 @@ class Engine {
 
   stopAt(v, when) {
     v.stopT = when;
-    for (const n of [v.o1, v.o2, v.os, v.nz]) if (n) { try { n.stop(when); } catch (e) { /* already stopped */ } }
+    for (const n of [v.o1, v.o2, v.os, v.nz, ...(v.extra || [])]) if (n) { try { n.stop(when); } catch (e) { /* already stopped */ } }
   }
 
   cleanup(v) {
@@ -2063,6 +2163,7 @@ function renderPatch() {
   const vco = $('#m-vco').closest('.module');
   vco.classList.toggle('idle', !!patch.inst);
   $('#vcoIdle').hidden = !patch.inst;
+  $('#vcoVox').hidden = !!patch.inst || patch.vox !== 'choir';
   renderTracks(); renderLoad();
 }
 // Show on the screen while recorded instruments are loading, or if they failed to load.
@@ -2554,11 +2655,13 @@ function bindUI() {
 /* ===================== language switch ===================== */
 function fillSelects() {
   const grp = (label, html) => `<optgroup label="${tx(label)}">${html}</optgroup>`;
-  const list = (fmt, rec) => PRESETS.map((p, i) => (!!p.rec === rec ? fmt(p, i) : '')).join('');
+  const kind = p => (p.rec ? 'rec' : p.vox ? 'vox' : 'syn');
+  const list = (fmt, k) => PRESETS.map((p, i) => (kind(p) === k ? fmt(p, i) : '')).join('');
   const num = (p, i) => `<option value="${i}">${String(i + 1).padStart(2, '0')} ${p.n}</option>`;
   const plain = (p, i) => `<option value="${i}">${p.n}</option>`;   // cards: names only, no numbers
-  $('#patchSel').innerHTML = grp('실제 악기 녹음', list(num, true)) + grp('신스 음색', list(num, false));
-  $$('.tinst').forEach(el => { el.innerHTML = grp('실제 악기 녹음', list(plain, true)) + grp('신스 음색', list(plain, false)); });
+  const groups = fmt => grp('실제 악기 녹음', list(fmt, 'rec')) + grp('신스 음색', list(fmt, 'syn')) + grp('목소리 합창', list(fmt, 'vox'));
+  $('#patchSel').innerHTML = groups(num);
+  $$('.tinst').forEach(el => { el.innerHTML = groups(plain); });
   const mixOpt = g => MIXES.map((m, i) => ((m.group || (m.world ? 'world' : 'genre')) === g ? `<option value="${i}">${withSub(m.n, m.ko)}</option>` : '')).join('');
   // A blank song (NEW) shows as 'NEW SONG'; it can only be reached with the NEW button, not picked here.
   $('#mixSel').innerHTML = `<option value="-1" disabled hidden>${withSub('NEW SONG', '새 곡')}</option>`
